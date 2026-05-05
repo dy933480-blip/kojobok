@@ -1,0 +1,138 @@
+// Replace all Notification-related code with this safe version
+function isNotificationSupported() {
+    return typeof Notification !== 'undefined' && 
+           typeof navigator !== 'undefined' && 
+           typeof navigator.serviceWorker !== 'undefined';
+}
+
+// Modified initPushNotifications function
+async function initPushNotifications() {
+    try {
+        console.log('1️⃣ Initializing push notifications...');
+        
+        // Check if Notification API exists
+        if (!isNotificationSupported()) {
+            console.log('⚠️ Notifications not supported in this environment (Android WebView)');
+            notifStatusSpan.innerText = '📱 WebView';
+            notifStatusSpan.className = 'notif-status';
+            statusDiv.innerHTML += ' | ⚠️ Using WebView - Push limited';
+            return;
+        }
+        
+        if (!('serviceWorker' in navigator)) {
+            throw new Error('Service Worker not supported in this browser');
+        }
+        
+        console.log('2️⃣ Registering service worker...');
+        const registration = await navigator.serviceWorker.register('/firebase-messaging-sw.js');
+        console.log('✅ Service Worker registered:', registration);
+        
+        console.log('3️⃣ Requesting notification permission...');
+        const permission = await Notification.requestPermission();
+        
+        if (permission !== 'granted') {
+            throw new Error(`Notification permission denied: ${permission}`);
+        }
+        
+        console.log('4️⃣ Getting FCM token with VAPID key...');
+        const vapidKey = 'BDpmmdRM9qDmpN9vZBTHXVEBxIyJU_Pc2ZXCIqborayKgUTGRU9phaIMHiIGPDdf9eCUE72pDiczlofH_EpJj7M';
+        
+        const token = await messaging.getToken({ 
+            vapidKey: vapidKey,
+            serviceWorkerRegistration: registration
+        });
+        
+        if (token) {
+            fcmToken = token;
+            console.log('✅ FCM Token:', token);
+            notifStatusSpan.innerText = '✅ Allowed';
+            notifStatusSpan.className = 'notif-status granted';
+            statusDiv.innerHTML += ' | 🔔 Push ready';
+            
+            // Store token in Firebase
+            const tokensRef = database.ref('push_tokens');
+            const snapshot = await tokensRef.once('value');
+            let tokenExists = false;
+            
+            if (snapshot.exists()) {
+                snapshot.forEach((child) => {
+                    if (child.val().token === token) {
+                        tokenExists = true;
+                    }
+                });
+            }
+            
+            if (!tokenExists) {
+                await tokensRef.push({
+                    token: token,
+                    userAgent: navigator.userAgent,
+                    timestamp: firebase.database.ServerValue.TIMESTAMP,
+                    lastSeen: firebase.database.ServerValue.TIMESTAMP,
+                    platform: 'android_webview'
+                });
+                console.log('✅ Token saved to Firebase');
+            } else {
+                for (const key in snapshot.val()) {
+                    if (snapshot.val()[key].token === token) {
+                        await tokensRef.child(key).update({
+                            lastSeen: firebase.database.ServerValue.TIMESTAMP
+                        });
+                        break;
+                    }
+                }
+            }
+            
+            localStorage.setItem('fcm_token', token);
+        } else {
+            console.log('No registration token available');
+            statusDiv.innerHTML += ' | ⚠️ No FCM token';
+        }
+        
+    } catch (err) {
+        console.error('❌ Push notification error:', err);
+        notifStatusSpan.innerText = '⚠️ Unavailable';
+        notifStatusSpan.className = 'notif-status denied';
+        
+        // Don't show error in status for Android app
+        if (!isNotificationSupported()) {
+            console.log('Running in WebView - notifications not available');
+        } else {
+            statusDiv.innerHTML += ` | ⚠️ Push unavailable`;
+        }
+    }
+}
+
+// Modified foreground message handler with safe check
+messaging.onMessage((payload) => {
+    console.log('📱 Foreground message received:', payload);
+    
+    const messageId = payload.messageId || payload.collapseKey || Date.now().toString();
+    
+    // Prevent duplicate foreground messages within 5 seconds
+    if (shownForegroundMessages.has(messageId)) {
+        console.log('Duplicate foreground message ignored');
+        return;
+    }
+    
+    shownForegroundMessages.add(messageId);
+    setTimeout(() => shownForegroundMessages.delete(messageId), 5000);
+    
+    // Only show status update, no system notification popup
+    const notificationBody = payload.notification?.body || 'A trading level has been updated';
+    statusDiv.innerHTML = `🔔 ${notificationBody}`;
+    statusDiv.style.borderLeftColor = "#ffd966";
+    
+    // Also animate bell
+    bellIcon.classList.add('active');
+    setTimeout(() => bellIcon.classList.remove('active'), 500);
+    
+    // Revert status after 3 seconds
+    setTimeout(() => {
+        const summary = [];
+        if (currentValues.level1 !== null) summary.push(`level1=${currentValues.level1}`);
+        if (currentValues.level2 !== null) summary.push(`level2=${currentValues.level2}`);
+        if (currentValues.level3 !== null) summary.push(`level3=${currentValues.level3}`);
+        statusDiv.innerHTML = summary.length ? summary.join(' · ') : "Ready";
+        statusDiv.style.borderLeftColor = "#00b894";
+    }, 3000);
+});
